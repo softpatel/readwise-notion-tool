@@ -1,0 +1,18 @@
+{
+  "name": "readwise-notion-tool",
+  "version": "1.0.0",
+  "main": "kindle-notion-sync.js",
+  "scripts": {
+    "sync": "node kindle-notion-sync.js",
+    "start": "node kindle-notion-sync.js"
+  },
+  "keywords": [],
+  "author": "Nil Patel",
+  "license": "MIT",
+  "description": "Sync Kindle highlights to Notion",
+  "dependencies": {
+    "@notionhq/client": "^5.6.0",
+    "dotenv": "^17.2.3",
+    "puppeteer": "^24.34.0"
+  }
+}
