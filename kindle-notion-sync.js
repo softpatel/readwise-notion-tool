@@ -1,6 +1,8 @@
 require('dotenv').config();
 const puppeteer = require('puppeteer');
 const { Client } = require('@notionhq/client');
+const fs = require('fs');
+const path = require('path');
 
 // Verify environment variables
 if (!process.env.NOTION_API_KEY || !process.env.NOTION_DATABASE_ID) {
@@ -17,9 +19,45 @@ const notion = new Client({
 const AMAZON_EMAIL = process.env.AMAZON_EMAIL;
 const AMAZON_PASSWORD = process.env.AMAZON_PASSWORD;
 const NOTION_DATABASE_ID = process.env.NOTION_DATABASE_ID;
+const COOKIES_PATH = path.join(__dirname, 'amazon-cookies.json');
 
 // Cache for data source ID
 let dataSourceId = null;
+
+// Save cookies to file
+async function saveCookies(page) {
+  const cookies = await page.cookies();
+  fs.writeFileSync(COOKIES_PATH, JSON.stringify(cookies, null, 2));
+  console.log('✓ Session saved for future use');
+}
+
+// Load cookies from file
+async function loadCookies(page) {
+  if (fs.existsSync(COOKIES_PATH)) {
+    const cookies = JSON.parse(fs.readFileSync(COOKIES_PATH, 'utf-8'));
+    await page.setCookie(...cookies);
+    console.log('✓ Loaded saved session');
+    return true;
+  }
+  return false;
+}
+
+// Check if already logged in
+async function isLoggedIn(page) {
+  try {
+    // Check if we can access the notebook page without redirect
+    const response = await page.goto('https://read.amazon.com/notebook', {
+      waitUntil: 'networkidle2',
+      timeout: 15000
+    });
+    
+    // If we're on the notebook page (not redirected to login), we're logged in
+    const url = page.url();
+    return url.includes('read.amazon.com/notebook');
+  } catch (error) {
+    return false;
+  }
+}
 
 // Get the data source ID from the database
 async function getDataSourceId() {
@@ -28,12 +66,10 @@ async function getDataSourceId() {
   try {
     console.log('Getting data source ID from database...');
     
-    // Retrieve the database to get its data sources
     const database = await notion.databases.retrieve({
       database_id: NOTION_DATABASE_ID
     });
     
-    // Get the first data source (most databases only have one)
     if (database.data_sources && database.data_sources.length > 0) {
       dataSourceId = database.data_sources[0].id;
       console.log('Found data source ID:', dataSourceId);
@@ -59,25 +95,29 @@ async function scrapeKindleHighlights() {
   const page = await browser.newPage();
   
   try {
-    // Navigate to Amazon sign-in
-    console.log('Navigating to Amazon sign-in...');
-    await page.goto('https://read.amazon.com/notebook', {
-      waitUntil: 'networkidle2'
-    });
+    // Try to load existing session
+    const hadCookies = await loadCookies(page);
     
-    // Login
-    console.log('Logging in...');
-    await page.type('#ap_email', AMAZON_EMAIL);
-    await page.click('#continue');
-    await page.waitForSelector('#ap_password', { timeout: 5000 });
-    await page.type('#ap_password', AMAZON_PASSWORD);
-    await page.click('#signInSubmit');
-    
-    // Wait for notebook page to load
-    console.log('Waiting for notebook page...');
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 });
+    // Check if we're already logged in
+    if (hadCookies) {
+      console.log('Checking if session is still valid...');
+      const loggedIn = await isLoggedIn(page);
+      
+      if (loggedIn) {
+        console.log('✓ Already logged in, skipping authentication');
+      } else {
+        console.log('Session expired, need to login again');
+        await performLogin(page);
+        await saveCookies(page);
+      }
+    } else {
+      console.log('No saved session found, performing first-time login...');
+      await performLogin(page);
+      await saveCookies(page);
+    }
     
     // Wait for the library to load
+    console.log('Waiting for library to load...');
     await page.waitForSelector('#kp-notebook-library', { timeout: 10000 });
     await new Promise(r => setTimeout(r, 2000));
     
@@ -89,11 +129,9 @@ async function scrapeKindleHighlights() {
       const bookElements = document.querySelectorAll('#kp-notebook-library > div');
       
       bookElements.forEach((bookEl, index) => {
-        // Try to find title
         let titleEl = bookEl.querySelector('h2');
-        
-        // Try to find author
         let authorEl = bookEl.querySelector('p');
+        
         if (!authorEl) {
           const textElements = bookEl.querySelectorAll('span, div');
           for (const el of textElements) {
@@ -105,11 +143,11 @@ async function scrapeKindleHighlights() {
         }
         
         if (titleEl) {
-            books.push({
+          books.push({
             title: titleEl.textContent.trim(),
             author: authorEl ? authorEl.textContent.replace('By: ', '').trim() : 'Unknown',
             index: index
-            });
+          });
         }
       });
       
@@ -119,6 +157,12 @@ async function scrapeKindleHighlights() {
     console.log(`Found ${bookList.length} books in library`);
     
     const allBooks = [];
+
+    // Get ASINs for all books
+    const asins = await page.evaluate(() => {
+      const asinElements = document.querySelectorAll('.kp-notebook-library-each-book');
+      return Array.from(asinElements).map(el => el.getAttribute("id"));
+    });
     
     // Process each book
     for (let i = 0; i < bookList.length; i++) {
@@ -126,7 +170,6 @@ async function scrapeKindleHighlights() {
       console.log(`\nProcessing book ${i + 1}/${bookList.length}: ${bookInfo.title}`);
       
       try {
-        // Click on the book in the sidebar
         await page.evaluate((index) => {
           const bookElements = document.querySelectorAll('#kp-notebook-library > div a');
           const bookEl = bookElements[index];
@@ -135,28 +178,20 @@ async function scrapeKindleHighlights() {
           }
         }, bookInfo.index);
         
-        // Wait for highlights to load
         await new Promise(r => setTimeout(r, 3000));
         
-        // Extract highlights from the right panel
         const highlights = await page.evaluate(() => {
           const highlights = [];
-          
-          // Find all highlight containers - look for spans with id="highlight"
           const highlightSpans = document.querySelectorAll('span[id="highlight"]');
           
           highlightSpans.forEach(highlightSpan => {
-            // Get the highlight text
             const text = highlightSpan.textContent.trim();
-            
-            // Look for location in the parent or nearby elements
             let location = '';
             let currentEl = highlightSpan.parentElement;
             
-            // Search up the DOM tree for location info
             for (let i = 0; i < 5 && currentEl; i++) {
-              const locationText = currentEl.textContent;
-              const locMatch = locationText.match(/Location:\s*(\d+)/i);
+              const locationText = currentEl.textContent || '';
+              const locMatch = locationText.match(/Location:\s*([\d,]+)/i);
               if (locMatch) {
                 location = locMatch[1];
                 break;
@@ -177,16 +212,8 @@ async function scrapeKindleHighlights() {
         
         console.log(`Found ${highlights.length} highlights`);
         
-        if (highlights.length > 0) {
-          // Try to get ASIN from the page
-          const asin = await page.evaluate(() => {
-            const links = document.querySelectorAll('a[href*="asin"]');
-            for (const link of links) {
-              const match = link.href.match(/asin[=/]([A-Z0-9]{10})/i);
-              if (match) return match[1];
-            }
-            return '';
-          });
+        if (highlights.length > 0) {       
+          const asin = asins[bookInfo.index] || ''; // Match ASIN to the current book index
           
           allBooks.push({
             title: bookInfo.title,
@@ -212,6 +239,27 @@ async function scrapeKindleHighlights() {
   }
 }
 
+// Perform login to Amazon
+async function performLogin(page) {
+  console.log('Navigating to Amazon sign-in...');
+  await page.goto('https://read.amazon.com/notebook', {
+    waitUntil: 'networkidle2'
+  });
+  
+  console.log('Logging in...');
+  await page.type('#ap_email', AMAZON_EMAIL);
+  await page.click('#continue');
+  await page.waitForSelector('#ap_password', { timeout: 5000 });
+  await page.type('#ap_password', AMAZON_PASSWORD);
+  await page.click('#signInSubmit');
+  
+  console.log('\n⚠️  IMPORTANT: You may need to approve this login on your phone/device.');
+  console.log('Once approved, the session will be saved for future runs.\n');
+  
+  // Wait for notebook page to load (this might take time if 2FA is required)
+  await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 120000 });
+}
+
 // Find book page in Notion data source
 async function findNotionBookPage(title, author) {
   try {
@@ -219,7 +267,6 @@ async function findNotionBookPage(title, author) {
     
     const dsId = await getDataSourceId();
     
-    // Use the new data source query endpoint
     const response = await notion.request({
       path: `data_sources/${dsId}/query`,
       method: 'POST',
@@ -251,7 +298,6 @@ async function createNotionBookPage(book) {
       ? `https://www.amazon.com/gp/product/${book.asin}`
       : '';
     
-    // Create page with data_source_id parent (new API)
     const response = await notion.pages.create({
       parent: { 
         type: 'data_source_id',
@@ -302,7 +348,6 @@ async function getExistingHighlights(pageId) {
           .join('')
           .trim();
         
-        // Extract just the highlight text (before location)
         const highlightText = text.split('(Location')[0].trim();
         existingHighlights.add(highlightText);
       }
@@ -318,10 +363,8 @@ async function getExistingHighlights(pageId) {
 // Add highlights to Notion page
 async function addHighlightsToNotion(pageId, highlights, asin) {
   try {
-    // Get existing highlights to avoid duplicates
     const existingHighlights = await getExistingHighlights(pageId);
     
-    // Filter out duplicates
     const newHighlights = highlights.filter(h => 
       !existingHighlights.has(h.text.trim())
     );
@@ -333,7 +376,6 @@ async function addHighlightsToNotion(pageId, highlights, asin) {
     
     console.log(`Adding ${newHighlights.length} new highlights...`);
     
-    // Create blocks for new highlights
     const blocks = newHighlights.map(highlight => {
       const kindleUrl = asin && highlight.location
         ? `https://readwise.io/to_kindle?action=open&asin=${asin}&location=${highlight.location}`
@@ -364,7 +406,6 @@ async function addHighlightsToNotion(pageId, highlights, asin) {
       };
     });
     
-    // Append blocks to page (in batches of 100, Notion limit)
     for (let i = 0; i < blocks.length; i += 100) {
       const batch = blocks.slice(i, i + 100);
       await notion.blocks.children.append({
@@ -373,7 +414,6 @@ async function addHighlightsToNotion(pageId, highlights, asin) {
       });
     }
     
-    // Update highlight count
     await notion.pages.update({
       page_id: pageId,
       properties: {
@@ -395,7 +435,6 @@ async function syncKindleToNotion() {
   try {
     console.log('Starting Kindle to Notion sync...\n');
     
-    // Step 1: Scrape Kindle highlights
     const books = await scrapeKindleHighlights();
     
     if (books.length === 0) {
@@ -405,7 +444,6 @@ async function syncKindleToNotion() {
     
     console.log(`\nProcessing ${books.length} books...\n`);
     
-    // Step 2: Process each book
     let totalNewHighlights = 0;
     
     for (const book of books) {
@@ -413,7 +451,6 @@ async function syncKindleToNotion() {
       console.log(`Author: ${book.author}`);
       console.log(`Highlights found: ${book.highlights.length}`);
       
-      // Find or create book page
       let pageId = await findNotionBookPage(book.title, book.author);
       
       if (!pageId) {
@@ -422,7 +459,6 @@ async function syncKindleToNotion() {
         console.log('Book page found in Notion');
       }
       
-      // Add highlights
       const newCount = await addHighlightsToNotion(
         pageId, 
         book.highlights, 
